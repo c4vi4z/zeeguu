@@ -1,0 +1,2 @@
+# zeeguu
+bot :3
