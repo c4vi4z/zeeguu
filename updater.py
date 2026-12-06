@@ -2,7 +2,7 @@ import os, sys, re, json, ssl, zipfile, platform, subprocess, webbrowser
 import urllib.request, urllib.error
 import bot
 
-REPO = "c4vi4z/zeeguubot"
+REPO = "c4vi4z/zeeguu"
 FROZEN = getattr(sys, "frozen", False)
 
 try:

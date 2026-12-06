@@ -58,7 +58,7 @@ LIGHT = {"bg": "#f0f0f0", "fg": "#111111", "field": "#ffffff", "btn": "#e1e1e1",
 DARK = {"bg": "#1e1f22", "fg": "#e6e6e6", "field": "#2b2d31", "btn": "#383a40", "hover": "#4a4d55", "sel": "#4f7cff", "selfg": "#ffffff", "border": "#4a4c52", "dim": "#777b85"}
 PAL = dict(LIGHT)
 
-PAIRS = {"scroll_min": "scroll_max", "scroll_max": "scroll_min", "end_min": "end_max", "end_max": "end_min"}
+PAIRS = {"end_min": "end_max", "end_max": "end_min"}
 
 
 def load_settings():
@@ -89,7 +89,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("Zeeguu Bot v" + bot_mod.APP_VERSION)
-        root.geometry("540x560")
+        root.geometry("540x600")
         root.minsize(480, 460)
 
         self.default_bg = root.cget("bg")
@@ -113,18 +113,14 @@ class App:
         self.settings = load_settings()
 
         s = self.settings
-        smin = num(s.get("scroll_min"), bot_mod.SCROLL_MIN)
-        smax = num(s.get("scroll_max"), bot_mod.SCROLL_MAX)
-        if smin > smax:
-            smin, smax = smax, smin
         emin = num(s.get("end_min"), bot_mod.END_MIN)
         emax = num(s.get("end_max"), bot_mod.END_MAX)
         if emin > emax:
             emin, emax = emax, emin
-        self.scroll_min = tk.DoubleVar(value=smin)
-        self.scroll_max = tk.DoubleVar(value=smax)
         self.end_min = tk.DoubleVar(value=emin)
         self.end_max = tk.DoubleVar(value=emax)
+        self.word_rate = tk.DoubleVar(value=num(s.get("word_rate"), bot_mod.WORD_RATE))
+        self.word_len = tk.IntVar(value=int(num(s.get("word_len"), bot_mod.WORD_MIN_LEN)))
         self.dark = tk.BooleanVar(value=bool(s.get("dark", False)))
         self.apply_options(False)
 
@@ -157,15 +153,20 @@ class App:
         self.btn_open = ttk.Button(top, text="1. Open Chrome", command=self.open_chrome)
         self.btn_open.pack(side="left")
 
-        opt = ttk.LabelFrame(r, text="2. Hoe lang lezen")
+        opt = ttk.LabelFrame(r, text="2. Hoe lezen")
         opt.pack(fill="x", **pad)
         row = ttk.Frame(opt)
-        row.pack(fill="x", padx=8, pady=8)
-        ttk.Label(row, text="Minuten:").pack(side="left")
-        self.minutes = tk.IntVar(value=int(num(self.settings.get("minutes"), 30)))
-        ttk.Spinbox(row, from_=1, to=600, width=6, textvariable=self.minutes).pack(side="left", padx=6)
+        row.pack(fill="x", padx=8, pady=(8, 2))
+        ttk.Label(row, text="Leessnelheid (woorden per minuut):").pack(side="left")
+        self.wpm = tk.IntVar(value=int(num(self.settings.get("wpm"), bot_mod.WPM)))
+        ttk.Spinbox(row, from_=60, to=600, increment=10, width=6, textvariable=self.wpm).pack(side="left", padx=6)
+        row2 = ttk.Frame(opt)
+        row2.pack(fill="x", padx=8, pady=(2, 8))
+        ttk.Label(row2, text="Stop na (minuten, 0 = alle artikelen 1x):").pack(side="left")
+        self.minutes = tk.IntVar(value=int(num(self.settings.get("minutes"), 0)))
+        ttk.Spinbox(row2, from_=0, to=600, width=6, textvariable=self.minutes).pack(side="left", padx=6)
         self.shuffle = tk.BooleanVar(value=bool(self.settings.get("shuffle", False)))
-        ttk.Checkbutton(row, text="Willekeurige volgorde", variable=self.shuffle).pack(side="left", padx=14)
+        ttk.Checkbutton(row2, text="Willekeurige volgorde", variable=self.shuffle).pack(side="left", padx=14)
 
         ctl = ttk.Frame(r)
         ctl.pack(fill="x", **pad)
@@ -232,34 +233,38 @@ class App:
         self.save_settings()
 
     def apply_options(self, save=True):
-        bot_mod.SCROLL_MIN = float(self.scroll_min.get())
-        bot_mod.SCROLL_MAX = float(self.scroll_max.get())
         bot_mod.END_MIN = float(self.end_min.get())
         bot_mod.END_MAX = float(self.end_max.get())
+        bot_mod.WORD_RATE = float(self.word_rate.get())
+        bot_mod.WORD_MIN_LEN = int(self.word_len.get())
         if save:
             self.save_settings()
 
-    def fmt(self, val):
-        return ("%g" % val) + " s"
+    def fmt(self, val, unit):
+        if unit == "n":
+            return str(int(val))
+        return ("%g" % val) + (" s" if unit == "s" else "")
 
-    def add_slider(self, parent, row, name, text, var, lo, hi, step):
+    def add_slider(self, parent, row, name, text, var, lo, hi, step, unit):
         ttk.Label(parent, text=text, width=6).grid(row=row, column=0, sticky="w", pady=2)
         label = ttk.Label(parent, width=7, anchor="e")
         scale = ttk.Scale(parent, from_=lo, to=hi, orient="horizontal", length=240, command=lambda v: self.slider_moved(name, v))
         scale.grid(row=row, column=1, sticky="ew", padx=6, pady=2)
         label.grid(row=row, column=2, pady=2)
-        self.sl[name] = (var, scale, label, step)
+        self.sl[name] = (var, scale, label, step, unit)
         scale.set(var.get())
-        label.configure(text=self.fmt(var.get()))
+        label.configure(text=self.fmt(var.get(), unit))
 
     def slider_moved(self, name, v):
         if name not in self.sl:
             return
-        var, scale, label, step = self.sl[name]
+        var, scale, label, step, unit = self.sl[name]
         val = round(float(v) / step) * step
         val = round(val, 2)
+        if unit == "n":
+            val = int(val)
         var.set(val)
-        label.configure(text=self.fmt(val))
+        label.configure(text=self.fmt(val, unit))
         if self.building:
             return
         other = PAIRS.get(name)
@@ -290,13 +295,14 @@ class App:
         f.columnconfigure(1, weight=1)
         self.sl = {}
         self.building = True
-        ttk.Label(f, text="Wachttijd tussen scrollen (willekeurig tussen min en max)").grid(row=0, column=0, columnspan=3, sticky="w")
-        self.add_slider(f, 1, "scroll_min", "min", self.scroll_min, 0.5, 20, 0.5)
-        self.add_slider(f, 2, "scroll_max", "max", self.scroll_max, 0.5, 20, 0.5)
-        ttk.Label(f, text="Pauze aan het einde van een artikel").grid(row=3, column=0, columnspan=3, sticky="w", pady=(12, 0))
-        self.add_slider(f, 4, "end_min", "min", self.end_min, 0, 30, 0.5)
-        self.add_slider(f, 5, "end_max", "max", self.end_max, 0, 30, 0.5)
-        ttk.Button(f, text="Sluiten", command=self.close_settings).grid(row=6, column=0, columnspan=3, pady=(14, 0))
+        ttk.Label(f, text="Moeilijke woorden aanklikken (per 100 woorden, 0 = uit)").grid(row=0, column=0, columnspan=3, sticky="w")
+        self.add_slider(f, 1, "word_rate", "", self.word_rate, 0, 10, 0.5, "x")
+        ttk.Label(f, text="Een woord is moeilijk vanaf zoveel letters").grid(row=2, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        self.add_slider(f, 3, "word_len", "", self.word_len, 5, 14, 1, "n")
+        ttk.Label(f, text="Pauze aan het einde van een artikel").grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        self.add_slider(f, 5, "end_min", "min", self.end_min, 0, 30, 0.5, "s")
+        self.add_slider(f, 6, "end_max", "max", self.end_max, 0, 30, 0.5, "s")
+        ttk.Button(f, text="Sluiten", command=self.close_settings).grid(row=7, column=0, columnspan=3, pady=(14, 0))
         self.building = False
 
     def close_settings(self):
@@ -309,18 +315,25 @@ class App:
 
     def get_minutes(self):
         try:
-            return max(1, int(self.minutes.get()))
+            return max(0, int(self.minutes.get()))
         except (ValueError, tk.TclError):
-            return 30
+            return 0
+
+    def get_wpm(self):
+        try:
+            return max(30, min(1000, int(self.wpm.get())))
+        except (ValueError, tk.TclError):
+            return 200
 
     def save_settings(self):
         try:
             data = {
                 "url": self.url.get().strip(),
+                "wpm": self.get_wpm(),
                 "minutes": self.get_minutes(),
                 "shuffle": bool(self.shuffle.get()),
-                "scroll_min": float(self.scroll_min.get()),
-                "scroll_max": float(self.scroll_max.get()),
+                "word_rate": float(self.word_rate.get()),
+                "word_len": int(self.word_len.get()),
                 "end_min": float(self.end_min.get()),
                 "end_max": float(self.end_max.get()),
                 "dark": bool(self.dark.get()),
@@ -454,7 +467,7 @@ class App:
         def work():
             try:
                 bot_mod.open_browser(url)
-                self.log("chrome open. log in bij zeeguu, kies minuten en klik Start.")
+                self.log("chrome open. log in bij zeeguu, kies leessnelheid en klik Start.")
                 self.q.put(("status", "wacht op jou: log in"))
             except Exception as e:
                 lines = str(e).splitlines()
@@ -472,17 +485,18 @@ class App:
             messagebox.showinfo("Zeeguu Bot", "klik eerst 'Open Chrome' en log in.")
             return
         self.save_settings()
+        bot_mod.WPM = self.get_wpm()
         self.stop.clear()
         self.set_running(True)
         self.status.set("bezig...")
-        self.worker = threading.Thread(target=self.run_bot, args=(self.get_minutes(), bool(self.shuffle.get())), daemon=True)
+        self.worker = threading.Thread(target=self.run_bot, args=(bool(self.shuffle.get()), self.get_minutes()), daemon=True)
         self.worker.start()
 
-    def run_bot(self, minutes, shuffle):
+    def run_bot(self, shuffle, max_minutes):
         try:
-            res = bot_mod.run(minutes, shuffle)
+            res = bot_mod.run(shuffle, max_minutes)
             if res == "done":
-                self.q.put(("status", "tijd om"))
+                self.q.put(("status", "klaar"))
             elif res == "stopped":
                 self.q.put(("status", "gestopt"))
             else:

@@ -3,6 +3,8 @@ import urllib.request, urllib.error
 from selenium import webdriver
 from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 
@@ -43,15 +45,23 @@ ROW_CLICK_SELECTOR = "[class*='SavedArticleRowsc__Content']"   # text part, not 
 SCROLLER_SELECTOR = "#scrollHolder"                            # main scroll container
 ARTICLE_URL_PART = "/read/article"
 
-# ---------------------------------------------------------------- reading behaviour (app sliders change these)
-SCROLL_MIN = 2.0      # seconds between scrolls
-SCROLL_MAX = 8.0
+# words in the article text. guess: zeeguu wraps every word in a <z-tag> element.
+# if the log says "geen klikbare woorden", inspect one word in devtools and fix this.
+WORD_SELECTOR = "z-tag, [class*='TranslatableWord'], [class*='translatable-word']"
+STRIP_CHARS = ".,;:!?\"'()[]{}\u00ab\u00bb\u201c\u201d\u201e\u2018\u2019"
+
+# ---------------------------------------------------------------- reading behaviour (app settings change these)
+WPM = 200             # reading speed, words per minute. time per article = words / WPM
+WORD_RATE = 2.0       # difficult words to click per 100 words (0 = never)
+WORD_MIN_LEN = 8      # a word counts as "difficult" from this many letters
+WORD_PAUSE = (1.5, 3.5)   # seconds "reading" the translation after a click
 END_MIN = 3.0         # seconds to linger at the end of an article
 END_MAX = 8.0
+MIN_ARTICLE_SECS = 20
+MAX_ARTICLE_SECS = 900
 SCROLL_PX = (120, 420)
 BACK_SCROLL_CHANCE = 0.08
 LIST_WAIT = 25
-REPORT_EVERY = 300
 
 VERSION = "153.0.8010.52"
 DL_URL = "https://storage.googleapis.com/chrome-for-testing-public/{v}/{p}/{name}-{p}.zip"
@@ -59,7 +69,6 @@ DL_URL = "https://storage.googleapis.com/chrome-for-testing-public/{v}/{p}/{name
 log = print
 stop = threading.Event()
 driver = None
-last_report = 0
 
 SYSTEM_BROWSER = False
 system = platform.system()
@@ -144,7 +153,7 @@ def debug_info():
         file_log("chrome " + CHROME_BIN + " bestaat " + str(os.path.exists(CHROME_BIN)))
         file_log("driver " + DRIVER_BIN + " bestaat " + str(os.path.exists(DRIVER_BIN)))
         file_log("profiel " + PROFILE + " bestaat " + str(os.path.isdir(PROFILE)))
-        file_log("scrollpauze " + str(SCROLL_MIN) + "-" + str(SCROLL_MAX) + "s, einde artikel " + str(END_MIN) + "-" + str(END_MAX) + "s")
+        file_log("wpm " + str(WPM) + ", moeilijke woorden per 100: " + str(WORD_RATE) + ", min lengte " + str(WORD_MIN_LEN) + ", einde artikel " + str(END_MIN) + "-" + str(END_MAX) + "s")
     except Exception as e:
         file_log("debug info mislukt: " + type(e).__name__)
 
@@ -385,12 +394,9 @@ def close():
 
 # ---------------------------------------------------------------- page helpers
 
-# scrolls #scrollHolder (fallback: window / biggest inner scroller).
-# returns [atBottom, scrollTop, scrollHeight]
-SCROLL_JS = """
-const delta = arguments[0];
-const sel = arguments[1];
-function scroller() {
+# finds the main scroll container: sel, else window, else biggest inner scroller
+SCROLLER_FN = """
+function scroller(sel) {
   const h = document.querySelector(sel);
   if (h && h.scrollHeight > h.clientHeight + 50) return h;
   const de = document.scrollingElement || document.documentElement;
@@ -405,10 +411,48 @@ function scroller() {
   }
   return best || de;
 }
-const s = scroller();
-s.scrollBy({top: delta, left: 0, behavior: 'smooth'});
-const atBottom = (s.scrollTop + s.clientHeight) >= (s.scrollHeight - 8);
-return [atBottom, s.scrollTop, s.scrollHeight];
+"""
+
+# args: delta, scroller selector. returns [atBottom, scrollTop, scrollHeight, clientHeight]
+SCROLL_JS = SCROLLER_FN + """
+const s = scroller(arguments[1]);
+s.scrollBy({top: arguments[0], left: 0, behavior: 'smooth'});
+return [(s.scrollTop + s.clientHeight) >= (s.scrollHeight - 8), s.scrollTop, s.scrollHeight, s.clientHeight];
+"""
+
+# args: scroller selector, word selector. counts words and tags every word element with data-zb.
+# returns [wordCount, [[idx, text], ...]]
+ANALYZE_JS = """
+const h = document.querySelector(arguments[0]) || document.body;
+let words = 0;
+for (const p of h.querySelectorAll('p')) {
+  const n = (p.innerText || '').trim().split(/\\s+/).filter(Boolean).length;
+  if (n >= 8) words += n;
+}
+if (words === 0) words = (h.innerText || '').trim().split(/\\s+/).filter(Boolean).length;
+const out = [];
+let i = 0;
+h.querySelectorAll(arguments[1]).forEach(el => {
+  const t = (el.textContent || '').trim();
+  if (t && t.length < 40) { el.setAttribute('data-zb', i); out.push([i, t]); i++; }
+});
+if (out.length > 0 && words < out.length * 0.5) words = out.length;
+return [words, out];
+"""
+
+# args: scroller selector, [idx...]. returns idx values currently in the middle 60% of the viewport
+VISIBLE_JS = SCROLLER_FN + """
+const s = scroller(arguments[0]);
+const root = (s === document.documentElement || s === document.scrollingElement);
+const top = root ? 0 : s.getBoundingClientRect().top;
+const bottom = root ? window.innerHeight : s.getBoundingClientRect().bottom;
+const lo = top + (bottom - top) * 0.2, hi = top + (bottom - top) * 0.8;
+return arguments[1].filter(i => {
+  const el = document.querySelector('[data-zb="' + i + '"]');
+  if (!el) return false;
+  const b = el.getBoundingClientRect();
+  return b.top >= lo && b.bottom <= hi;
+});
 """
 
 
@@ -472,53 +516,142 @@ def open_row(i):
     return False
 
 
-def tick(deadline):
-    global last_report
-    now = time.time()
-    if now - last_report >= REPORT_EVERY:
-        last_report = now
-        left = max(0, int((deadline - now) / 60))
-        log("nog ongeveer " + str(left) + " min")
+def analyze_article():
+    words, cands = driver.execute_script(ANALYZE_JS, SCROLLER_SELECTOR, WORD_SELECTOR)
+    return int(words), cands
 
 
-def read_article(deadline):
+def pick_words(cands, words):
+    """choose which long words to click: longer = more likely. returns {idx: word}."""
+    if WORD_RATE <= 0:
+        return {}
+    clean = []
+    seen = set()
+    for idx, text in cands:
+        w = text.strip().strip(STRIP_CHARS)
+        if len(w) < WORD_MIN_LEN:
+            continue
+        if not re.fullmatch(r"[^\W\d_]+(?:[-'\u2019][^\W\d_]+)?", w):
+            continue
+        key = w.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        clean.append((idx, w))
+    if not clean:
+        return {}
+    n = int(round(words / 100.0 * WORD_RATE * random.uniform(0.7, 1.3)))
+    n = max(1, min(n, len(clean)))
+    pool = clean[:]
+    picks = {}
+    for _ in range(n):
+        k = random.choices(range(len(pool)), weights=[len(w) ** 2 for _, w in pool])[0]
+        idx, w = pool.pop(k)
+        picks[idx] = w
+    return picks
+
+
+def click_word(idx, word):
+    try:
+        el = driver.find_element(By.CSS_SELECTOR, "[data-zb='" + str(idx) + "']")
+        log("  woord: " + word)
+        click(el)
+        pause(rand_between(*WORD_PAUSE))
+        ActionChains(driver).send_keys(Keys.ESCAPE).perform()
+        pause(0.4)
+    except StaleElementReferenceException:
+        pass
+    except Stopped:
+        raise
+    except Exception as e:
+        file_log("woord klik mislukt: " + type(e).__name__ + " " + str(e)[:200])
+
+
+def read_article(global_deadline):
+    """read one article for words/WPM seconds. returns seconds spent."""
+    t0 = time.time()
     pause(random.uniform(2.5, 5))
     log("  " + driver.current_url)
 
+    words, cands = 0, []
+    for attempt in range(3):
+        try:
+            words, cands = analyze_article()
+        except Exception as e:
+            file_log("analyse mislukt: " + type(e).__name__)
+        if words >= 30:
+            break
+        pause(3)
+
+    if words > 0:
+        target = words / max(1.0, float(WPM)) * 60.0 * random.uniform(0.9, 1.15)
+    else:
+        target = 60.0
+    target = max(MIN_ARTICLE_SECS, min(MAX_ARTICLE_SECS, target))
+    picks = pick_words(cands, words)
+    log("  " + str(words) + " woorden, lezen ~" + str(int(target)) + "s, " + str(len(picks)) + " moeilijke woorden")
+    if WORD_RATE > 0 and not cands:
+        log("  geen klikbare woorden gevonden (WORD_SELECTOR in bot.py klopt misschien niet)")
+    t_end = t0 + target
+    if global_deadline is not None:
+        t_end = min(t_end, global_deadline)
+
+    planned = dict(picks)
     stuck = 0
     last_top = -1
-    while time.time() < deadline:
+    px = random.randint(*SCROLL_PX)
+    remaining_dist = None
+    while time.time() < t_end:
         check()
-        tick(deadline)
         px = random.randint(*SCROLL_PX)
         if random.random() < BACK_SCROLL_CHANCE:
             px = -random.randint(40, 160)
         try:
-            at_bottom, top, height = driver.execute_script(SCROLL_JS, px, SCROLLER_SELECTOR)
+            at_bottom, top, height, client = driver.execute_script(SCROLL_JS, px, SCROLLER_SELECTOR)
+            remaining_dist = max(1.0, height - client - top)
         except Exception:
-            at_bottom, top, height = False, last_top, 0
+            at_bottom, top, remaining_dist = False, last_top, None
 
         if px > 0 and at_bottom:
             log("  einde artikel")
-            pause(min(rand_between(END_MIN, END_MAX), max(0, deadline - time.time())))
-            return
+            pause(min(rand_between(END_MIN, END_MAX), max(0, t_end - time.time()) + 3))
+            return time.time() - t0
         if px > 0 and abs(top - last_top) < 2:
             stuck += 1
             if stuck >= 4:
                 log("  scrollen blijft hangen, volgende")
-                return
+                return time.time() - t0
         else:
             stuck = 0
         last_top = top
-        pause(min(rand_between(SCROLL_MIN, SCROLL_MAX), max(0, deadline - time.time())))
+
+        # pace so the bottom is reached around t_end
+        left = max(0.0, t_end - time.time())
+        if remaining_dist:
+            wait = left / remaining_dist * abs(px) * random.uniform(0.6, 1.4)
+        else:
+            wait = 3.0
+        wait = max(0.8, min(20.0, wait))
+
+        settle = min(1.0, wait)
+        pause(settle)
+        if planned:
+            try:
+                vis = driver.execute_script(VISIBLE_JS, SCROLLER_SELECTOR, list(planned.keys()))
+            except Exception:
+                vis = []
+            if vis:
+                idx = vis[0]
+                click_word(idx, planned.pop(idx))
+        pause(max(0.0, min(wait - settle, t_end - time.time())))
+    return time.time() - t0
 
 
-def run(minutes, shuffle):
-    global last_report
+def run(shuffle, max_minutes):
     if not alive():
         raise RuntimeError("browser is niet open")
-    deadline = time.time() + minutes * 60
-    last_report = time.time()
+    t_start = time.time()
+    deadline = t_start + max_minutes * 60 if max_minutes > 0 else None
     n = 0
     try:
         rows = go_to_list()
@@ -526,13 +659,16 @@ def run(minutes, shuffle):
             log("geen opgeslagen artikelen gevonden. ben je ingelogd?")
             return "error"
         count = len(rows)
-        log(str(count) + " opgeslagen artikelen, lezen voor " + str(int(minutes)) + " min")
-        while time.time() < deadline:
+        if deadline is None:
+            log(str(count) + " opgeslagen artikelen, lezen op " + str(int(WPM)) + " woorden per minuut")
+        else:
+            log(str(count) + " opgeslagen artikelen, " + str(int(WPM)) + " wpm, maximaal " + str(int(max_minutes)) + " min")
+        while True:
             order = list(range(count))
             if shuffle:
                 random.shuffle(order)
             for i in order:
-                if time.time() >= deadline:
+                if deadline is not None and time.time() >= deadline:
                     break
                 rows = go_to_list()
                 if not rows:
@@ -543,8 +679,9 @@ def run(minutes, shuffle):
                 if not open_row(i):
                     continue
                 n += 1
-                read_article(deadline)
-            if time.time() >= deadline:
+                spent = read_article(deadline)
+                log("  klaar na " + str(int(spent)) + "s")
+            if deadline is None or time.time() >= deadline:
                 break
             rows = go_to_list()
             if rows:
@@ -553,5 +690,5 @@ def run(minutes, shuffle):
     except Stopped:
         log("gestopt")
         return "stopped"
-    log("tijd om. " + str(n) + " artikelen geopend")
+    log("klaar. " + str(n) + " artikelen, " + str(int((time.time() - t_start) / 60)) + " min")
     return "done"
