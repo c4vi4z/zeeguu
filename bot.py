@@ -37,7 +37,7 @@ PROFILE = os.path.join(PARENT, "chrome-profile")
 LOG_PATH = os.path.join(PARENT, "zeeguubot.log")
 os.makedirs(BASE, exist_ok=True)
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 INSTALLER_API = 99
 
 # ---------------------------------------------------------------- site config
