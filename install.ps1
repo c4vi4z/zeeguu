@@ -90,7 +90,7 @@ if (-not (Test-Path (Join-Path $venv "Scripts\python.exe"))) {
     if ($LASTEXITCODE -ne 0) { throw "venv maken mislukt" }
 }
 $vpy = Join-Path $venv "Scripts\python.exe"
-& $vpy -m pip install --quiet selenium
+& $vpy -m pip install --quiet selenium wordfreq
 if ($LASTEXITCODE -ne 0) { throw "selenium installeren mislukt (internet?)" }
 
 Write-Host "chrome downloaden..."

@@ -88,7 +88,7 @@ VPY="$DEST/.venv-zeeguu/bin/python"
 if [ ! -x "$VPY" ]; then
   "$PY" -m venv "$DEST/.venv-zeeguu" || { echo "venv maken mislukt (debian/ubuntu: sudo apt install python3-venv)"; exit 1; }
 fi
-"$VPY" -m pip install --quiet selenium
+"$VPY" -m pip install --quiet selenium wordfreq
 
 echo "chrome downloaden..."
 "$VPY" "$DEST/app/app.py" --setup

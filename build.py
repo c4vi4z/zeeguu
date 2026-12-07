@@ -10,7 +10,7 @@ if system == "Linux":
     print("linux: gebruik install.sh")
     sys.exit(0)
 
-subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "pyinstaller", "pillow", "selenium"])
+subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "pyinstaller", "pillow", "selenium", "wordfreq"])
 
 from PIL import Image
 
@@ -35,6 +35,8 @@ args = [
     "--hidden-import", "updater",
     "--collect-all", "selenium",
     "--collect-all", "certifi",
+    "--collect-all", "wordfreq",
+    "--collect-all", "langcodes",
 ]
 if system == "Darwin":
     args += ["--osx-bundle-identifier", "local.zeeguubot"]

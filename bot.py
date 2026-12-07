@@ -9,6 +9,11 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 
 try:
+    from wordfreq import zipf_frequency
+except Exception:
+    zipf_frequency = None
+
+try:
     import certifi
     ssl_ctx = ssl.create_default_context(cafile=certifi.where())
 except Exception:
@@ -48,12 +53,20 @@ ARTICLE_URL_PART = "/read/article"
 # words in the article text. guess: zeeguu wraps every word in a <z-tag> element.
 # if the log says "geen klikbare woorden", inspect one word in devtools and fix this.
 WORD_SELECTOR = "z-tag, [class*='TranslatableWord'], [class*='translatable-word']"
+# CEFR level -> zipf frequency cutoff (wordfreq scale, log10 of occurrences per billion words).
+# a word counts as hard for a level when 0 < zipf < cutoff, so a lower level means more words qualify.
+# rough vocabulary-size estimates: A1 ~ beyond the 600 most common words, A2 ~ 1.3k, B1 ~ 2.5k,
+# B2 ~ 4.5k, C1 ~ 9k, C2 ~ 18k. tweak to taste.
+LEVELS = {"A1": 5.2, "A2": 4.8, "B1": 4.5, "B2": 4.1, "C1": 3.7, "C2": 3.3}
+LANGS = ("da", "de", "en", "es", "fi", "fr", "it", "nl", "pl", "pt", "ru", "sv")
 STRIP_CHARS = ".,;:!?\"'()[]{}\u00ab\u00bb\u201c\u201d\u201e\u2018\u2019"
 
 # ---------------------------------------------------------------- reading behaviour (app settings change these)
 WPM = 200             # reading speed, words per minute. time per article = words / WPM
 WORD_RATE = 2.0       # difficult words to click per 100 words (0 = never)
-WORD_MIN_LEN = 8      # a word counts as "difficult" from this many letters
+WORD_MIN_LEN = 4      # ignore words shorter than this
+WORD_LEVEL = "B2"     # a word is "hard" when its estimated level is this or higher: A1 A2 B1 B2 C1 C2
+WORD_LANG = "auto"    # article language code for the frequency list, or "auto" to detect
 WORD_PAUSE = (1.5, 3.5)   # seconds "reading" the translation after a click
 END_MIN = 3.0         # seconds to linger at the end of an article
 END_MAX = 8.0
@@ -153,7 +166,7 @@ def debug_info():
         file_log("chrome " + CHROME_BIN + " bestaat " + str(os.path.exists(CHROME_BIN)))
         file_log("driver " + DRIVER_BIN + " bestaat " + str(os.path.exists(DRIVER_BIN)))
         file_log("profiel " + PROFILE + " bestaat " + str(os.path.isdir(PROFILE)))
-        file_log("wpm " + str(WPM) + ", moeilijke woorden per 100: " + str(WORD_RATE) + ", min lengte " + str(WORD_MIN_LEN) + ", einde artikel " + str(END_MIN) + "-" + str(END_MAX) + "s")
+        file_log("wpm " + str(WPM) + ", moeilijke woorden per 100: " + str(WORD_RATE) + ", niveau " + WORD_LEVEL + ", taal " + WORD_LANG + ", min lengte " + str(WORD_MIN_LEN) + ", wordfreq " + str(zipf_frequency is not None) + ", einde artikel " + str(END_MIN) + "-" + str(END_MAX) + "s")
     except Exception as e:
         file_log("debug info mislukt: " + type(e).__name__)
 
@@ -521,10 +534,37 @@ def analyze_article():
     return int(words), cands
 
 
+def detect_lang(texts):
+    """guess the article language: the one where the words have the highest mean frequency."""
+    sample = []
+    for t in texts:
+        w = t.strip().strip(STRIP_CHARS).lower()
+        if w.isalpha():
+            sample.append(w)
+        if len(sample) >= 120:
+            break
+    if len(sample) < 10:
+        return None
+    best, best_score = None, 0.0
+    for lang in LANGS:
+        try:
+            score = sum(zipf_frequency(w, lang) for w in sample) / len(sample)
+        except Exception:
+            continue
+        if score > best_score:
+            best, best_score = lang, score
+    if best_score < 2.0:
+        return None
+    return best
+
+
 def pick_words(cands, words):
-    """choose which long words to click: longer = more likely. returns {idx: word}."""
+    """choose which words to click. returns ({idx: word}, info text).
+
+    with wordfreq: words whose frequency says they are WORD_LEVEL or harder (rarer = likelier).
+    without it, or if the language is unknown: long words only."""
     if WORD_RATE <= 0:
-        return {}
+        return {}, ""
     clean = []
     seen = set()
     for idx, text in cands:
@@ -539,16 +579,44 @@ def pick_words(cands, words):
         seen.add(key)
         clean.append((idx, w))
     if not clean:
-        return {}
+        return {}, "geen geschikte woorden"
+
+    eligible = []
+    info = ""
+    lang = None
+    if zipf_frequency is not None:
+        lang = WORD_LANG if WORD_LANG in LANGS else detect_lang([t for _, t in cands])
+    if lang is not None:
+        cutoff = LEVELS.get(WORD_LEVEL, LEVELS["B2"])
+        for idx, w in clean:
+            try:
+                z = zipf_frequency(w.lower(), lang)
+            except Exception:
+                continue
+            # z == 0: not in the list at all, probably a name or a typo, so skip
+            if 0 < z < cutoff:
+                eligible.append((idx, w, cutoff - z + 0.5))
+        info = "taal " + lang + ", niveau " + WORD_LEVEL + ": " + str(len(eligible)) + " woorden komen in aanmerking"
+    else:
+        for idx, w in clean:
+            if len(w) >= max(WORD_MIN_LEN, 8):
+                eligible.append((idx, w, float(len(w) ** 2)))
+        if zipf_frequency is None:
+            info = "wordfreq ontbreekt, ik kies lange woorden (pip install wordfreq)"
+        else:
+            info = "taal niet herkend, ik kies lange woorden"
+    if not eligible:
+        return {}, info
+
     n = int(round(words / 100.0 * WORD_RATE * random.uniform(0.7, 1.3)))
-    n = max(1, min(n, len(clean)))
-    pool = clean[:]
+    n = max(1, min(n, len(eligible)))
+    pool = eligible[:]
     picks = {}
     for _ in range(n):
-        k = random.choices(range(len(pool)), weights=[len(w) ** 2 for _, w in pool])[0]
-        idx, w = pool.pop(k)
+        k = random.choices(range(len(pool)), weights=[p[2] for p in pool])[0]
+        idx, w, _ = pool.pop(k)
         picks[idx] = w
-    return picks
+    return picks, info
 
 
 def click_word(idx, word):
@@ -588,10 +656,12 @@ def read_article(global_deadline):
     else:
         target = 60.0
     target = max(MIN_ARTICLE_SECS, min(MAX_ARTICLE_SECS, target))
-    picks = pick_words(cands, words)
+    picks, pick_info = pick_words(cands, words)
     log("  " + str(words) + " woorden, lezen ~" + str(int(target)) + "s, " + str(len(picks)) + " moeilijke woorden")
     if WORD_RATE > 0 and not cands:
         log("  geen klikbare woorden gevonden (WORD_SELECTOR in bot.py klopt misschien niet)")
+    elif pick_info:
+        log("  " + pick_info)
     t_end = t0 + target
     if global_deadline is not None:
         t_end = min(t_end, global_deadline)

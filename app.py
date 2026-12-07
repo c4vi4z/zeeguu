@@ -21,8 +21,17 @@ if not getattr(sys, "frozen", False) and os.path.abspath(sys.prefix) != os.path.
         if not os.path.exists(py_console):
             venv.create(venv_dir, with_pip=True)
         if subprocess.call([py_console, "-c", "import selenium"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=noflag) != 0:
-            subprocess.check_call([py_console, "-m", "pip", "install", "--quiet", "selenium"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=noflag)
+            subprocess.check_call([py_console, "-m", "pip", "install", "--quiet", "selenium", "wordfreq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=noflag)
         sys.exit(subprocess.call([py_run, os.path.abspath(__file__)] + sys.argv[1:]))
+
+if not getattr(sys, "frozen", False):
+    try:
+        import wordfreq
+    except ImportError:
+        try:
+            subprocess.call([sys.executable, "-m", "pip", "install", "--quiet", "wordfreq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=noflag)
+        except Exception:
+            pass
 
 import json, queue, threading, traceback
 import tkinter as tk
@@ -89,7 +98,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("Zeeguu Bot v" + bot_mod.APP_VERSION)
-        root.geometry("540x600")
+        root.geometry("560x640")
         root.minsize(480, 460)
 
         self.default_bg = root.cget("bg")
@@ -121,6 +130,10 @@ class App:
         self.end_max = tk.DoubleVar(value=emax)
         self.word_rate = tk.DoubleVar(value=num(s.get("word_rate"), bot_mod.WORD_RATE))
         self.word_len = tk.IntVar(value=int(num(s.get("word_len"), bot_mod.WORD_MIN_LEN)))
+        lvl = s.get("word_level", bot_mod.WORD_LEVEL)
+        self.word_level = tk.StringVar(value=lvl if lvl in bot_mod.LEVELS else bot_mod.WORD_LEVEL)
+        lng = s.get("word_lang", bot_mod.WORD_LANG)
+        self.word_lang = tk.StringVar(value=lng if (lng == "auto" or lng in bot_mod.LANGS) else "auto")
         self.dark = tk.BooleanVar(value=bool(s.get("dark", False)))
         self.apply_options(False)
 
@@ -167,6 +180,16 @@ class App:
         ttk.Spinbox(row2, from_=0, to=600, width=6, textvariable=self.minutes).pack(side="left", padx=6)
         self.shuffle = tk.BooleanVar(value=bool(self.settings.get("shuffle", False)))
         ttk.Checkbutton(row2, text="Willekeurige volgorde", variable=self.shuffle).pack(side="left", padx=14)
+        row3 = ttk.Frame(opt)
+        row3.pack(fill="x", padx=8, pady=(2, 8))
+        ttk.Label(row3, text="Moeilijke woorden vanaf niveau:").pack(side="left")
+        cb = ttk.Combobox(row3, textvariable=self.word_level, values=list(bot_mod.LEVELS.keys()), width=4, state="readonly")
+        cb.pack(side="left", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.apply_options())
+        ttk.Label(row3, text="Taal:").pack(side="left", padx=(14, 0))
+        cb2 = ttk.Combobox(row3, textvariable=self.word_lang, values=["auto"] + list(bot_mod.LANGS), width=6, state="readonly")
+        cb2.pack(side="left", padx=6)
+        cb2.bind("<<ComboboxSelected>>", lambda e: self.apply_options())
 
         ctl = ttk.Frame(r)
         ctl.pack(fill="x", **pad)
@@ -209,6 +232,12 @@ class App:
             st.configure("TButton", background=p["btn"], foreground=p["fg"], padding=4)
             st.map("TButton", background=[("disabled", p["bg"]), ("active", p["hover"])], foreground=[("disabled", p["dim"])])
             st.configure("TEntry", fieldbackground=p["field"], foreground=p["fg"])
+            st.configure("TCombobox", fieldbackground=p["field"], foreground=p["fg"], background=p["btn"], arrowcolor=p["fg"], selectbackground=p["field"], selectforeground=p["fg"])
+            st.map("TCombobox", fieldbackground=[("readonly", p["field"])], foreground=[("readonly", p["fg"])], background=[("active", p["hover"])])
+            self.root.option_add("*TCombobox*Listbox.background", p["field"])
+            self.root.option_add("*TCombobox*Listbox.foreground", p["fg"])
+            self.root.option_add("*TCombobox*Listbox.selectBackground", p["sel"])
+            self.root.option_add("*TCombobox*Listbox.selectForeground", p["selfg"])
             st.configure("TSpinbox", fieldbackground=p["field"], foreground=p["fg"], background=p["btn"], arrowcolor=p["fg"])
             st.configure("TCheckbutton", background=p["bg"], foreground=p["fg"], indicatorbackground=p["field"], indicatorforeground=p["fg"])
             st.map("TCheckbutton", background=[("active", p["bg"])], indicatorbackground=[("pressed", p["btn"]), ("!pressed", p["field"])])
@@ -237,6 +266,8 @@ class App:
         bot_mod.END_MAX = float(self.end_max.get())
         bot_mod.WORD_RATE = float(self.word_rate.get())
         bot_mod.WORD_MIN_LEN = int(self.word_len.get())
+        bot_mod.WORD_LEVEL = self.word_level.get()
+        bot_mod.WORD_LANG = self.word_lang.get()
         if save:
             self.save_settings()
 
@@ -295,10 +326,10 @@ class App:
         f.columnconfigure(1, weight=1)
         self.sl = {}
         self.building = True
-        ttk.Label(f, text="Moeilijke woorden aanklikken (per 100 woorden, 0 = uit)").grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, text="Aantal moeilijke woorden per 100 woorden (0 = uit)").grid(row=0, column=0, columnspan=3, sticky="w")
         self.add_slider(f, 1, "word_rate", "", self.word_rate, 0, 10, 0.5, "x")
-        ttk.Label(f, text="Een woord is moeilijk vanaf zoveel letters").grid(row=2, column=0, columnspan=3, sticky="w", pady=(12, 0))
-        self.add_slider(f, 3, "word_len", "", self.word_len, 5, 14, 1, "n")
+        ttk.Label(f, text="Korte woorden negeren: minimaal zoveel letters").grid(row=2, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        self.add_slider(f, 3, "word_len", "", self.word_len, 3, 14, 1, "n")
         ttk.Label(f, text="Pauze aan het einde van een artikel").grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
         self.add_slider(f, 5, "end_min", "min", self.end_min, 0, 30, 0.5, "s")
         self.add_slider(f, 6, "end_max", "max", self.end_max, 0, 30, 0.5, "s")
@@ -334,6 +365,8 @@ class App:
                 "shuffle": bool(self.shuffle.get()),
                 "word_rate": float(self.word_rate.get()),
                 "word_len": int(self.word_len.get()),
+                "word_level": self.word_level.get(),
+                "word_lang": self.word_lang.get(),
                 "end_min": float(self.end_min.get()),
                 "end_max": float(self.end_max.get()),
                 "dark": bool(self.dark.get()),
